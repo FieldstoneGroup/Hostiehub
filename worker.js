@@ -1,3 +1,5 @@
+import { handleAiProxy, isMessagesRequest } from './ai-translate.js';
+
 const SUPABASE_URL = 'https://hjwkycknjiyvrxbcejet.supabase.co';
 // Public anon key, same value the dashboard already ships. Not a secret.
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhqd2t5Y2tuaml5dnJ4YmNlamV0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ4Njc3MjUsImV4cCI6MjA5MDQ0MzcyNX0.qmdp--Zw24bBlHqsXrQfFiIEv_ux0k9-1NE4RH_Ldb8';
@@ -349,10 +351,85 @@ async function handleProcessRefund(request, env, body) {
   });
 }
 
+// ── DAILY STORE RECONCILIATION ──
+// Compares paid Stripe Checkout Sessions on every connected host account with
+// saved orders (orders.stripe_session_id). Any paid session with no order, or
+// any account that can't be checked, is emailed to hello@stayable.co.
+// Read-only on Stripe and Supabase. Runs from the existing daily cron.
+export async function reconcileStoreOrders(env, options = {}) {
+  const supabaseUrl = 'https://hjwkycknjiyvrxbcejet.supabase.co';
+  const nowSec = Math.floor((options.now || Date.now()) / 1000);
+  const since = nowSec - (options.lookbackHours || 48) * 3600;
+  const until = nowSec - 30 * 60; // give the webhook 30 minutes
+  const sh = { 'apikey': env.SUPABASE_SERVICE_KEY, 'Authorization': `Bearer ${env.SUPABASE_SERVICE_KEY}` };
+  const hr = await fetch(`${supabaseUrl}/rest/v1/hosts?stripe_connected=eq.true&stripe_account_id=like.acct_*&select=id,username,stripe_account_id`, { headers: sh });
+  const hosts = await hr.json();
+  if (!hr.ok || !Array.isArray(hosts)) throw new Error('reconcile: hosts read failed ' + hr.status);
+  const missing = [];
+  const errors = [];
+  let checked = 0;
+  for (const h of hosts) {
+    let after = '';
+    for (let page = 0; page < 5; page++) {
+      const q = new URLSearchParams({ limit: '100', 'created[gte]': String(since), 'created[lte]': String(until), status: 'complete' });
+      if (after) q.set('starting_after', after);
+      let j = {};
+      const r = await fetch('https://api.stripe.com/v1/checkout/sessions?' + q.toString(), {
+        headers: { 'Authorization': `Bearer ${env.STRIPE_SECRET_KEY}`, 'Stripe-Account': h.stripe_account_id }
+      });
+      try { j = await r.json(); } catch (e) {}
+      if (!r.ok) { errors.push(`${h.username} (${h.stripe_account_id}): Stripe ${r.status} ${(j.error && j.error.message) || ''}`); break; }
+      const data = Array.isArray(j.data) ? j.data : [];
+      const paid = data.filter(s => s.mode === 'payment' && s.payment_status === 'paid');
+      if (paid.length) {
+        const ids = paid.map(s => s.id);
+        const or = await fetch(`${supabaseUrl}/rest/v1/orders?select=stripe_session_id&stripe_session_id=in.(${ids.map(encodeURIComponent).join(',')})`, { headers: sh });
+        let rows = null;
+        try { rows = await or.json(); } catch (e) {}
+        if (!or.ok || !Array.isArray(rows)) { errors.push(`${h.username}: orders read failed ${or.status}`); break; }
+        const have = new Set(rows.map(x => x.stripe_session_id));
+        for (const s of paid) {
+          checked++;
+          if (!have.has(s.id)) {
+            missing.push({ host: h.username, account: h.stripe_account_id, id: s.id,
+              amount: ((s.amount_total || 0) / 100).toFixed(2) + ' ' + String(s.currency || '').toUpperCase(),
+              email: (s.customer_details && s.customer_details.email) || s.customer_email || '',
+              name: (s.customer_details && s.customer_details.name) || '',
+              paid: new Date((s.created || 0) * 1000).toISOString() });
+          }
+        }
+      }
+      if (!j.has_more || !data.length) break;
+      after = data[data.length - 1].id;
+    }
+  }
+  console.log('Store reconcile:', hosts.length, 'hosts,', checked, 'paid sessions,', missing.length, 'missing,', errors.length, 'errors');
+  if ((missing.length || errors.length) && !options.dryRun) {
+    const esc = v => String(v == null ? '' : v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const rowsHtml = missing.map(m => `<li>${esc(m.host)}: ${esc(m.amount)} — ${esc(m.name)} ${esc(m.email)} — paid ${esc(m.paid)} — session ${esc(m.id)} (account ${esc(m.account)})</li>`).join('');
+    const errHtml = errors.map(e => `<li>${esc(e)}</li>`).join('');
+    await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RESEND_API_KEY}` },
+      body: JSON.stringify({
+        from: 'Hostie Hub <hello@hostiehub.com.au>',
+        to: 'hello@stayable.co',
+        subject: missing.length
+          ? `⚠️ Hostie Hub: ${missing.length} paid order${missing.length === 1 ? '' : 's'} missing from the store`
+          : '⚠️ Hostie Hub: daily order check could not complete',
+        html: '<p>Daily check of paid Stripe Checkout Sessions (last 48 hours) against saved Hostie Hub orders.</p>' +
+          (missing.length ? '<p><strong>Paid in Stripe but no order saved:</strong></p><ul>' + rowsHtml + '</ul><p>Add each one as an order and look after the guest.</p>' : '') +
+          (errors.length ? '<p><strong>Could not check:</strong></p><ul>' + errHtml + '</ul>' : ''),
+      }),
+    });
+  }
+  return { hosts: hosts.length, checked, missing, errors };
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
-      return new Response(null, { headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type, X-Service, Authorization, stripe-signature' } });
+      return new Response(null, { headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type, X-Service, Authorization, stripe-signature, X-Proxy-Token' } });
     }
 
     const service = request.headers.get('X-Service');
@@ -436,7 +513,25 @@ export default {
         try { productNotes = JSON.parse(meta.product_notes || '{}'); } catch(e) {}
 
         if (!hostId) {
-          console.log('No host_id in metadata — skipping order save');
+          console.warn('No host_id in metadata — order NOT saved. session:', session.id, 'account:', event.account || '', 'amount:', session.amount_total);
+          try {
+            const amt = ((session.amount_total || 0) / 100).toFixed(2) + ' ' + String(session.currency || '').toUpperCase();
+            const who = session.customer_details?.email || session.customer_email || '(no email)';
+            await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RESEND_API_KEY}` },
+              body: JSON.stringify({
+                from: 'Hostie Hub <hello@hostiehub.com.au>',
+                to: 'hello@stayable.co',
+                subject: '⚠️ Hostie Hub payment NOT saved as an order — ' + amt,
+                html: '<p>A guest paid through a Hostie Hub store, but the payment had no order details (no host_id in the Stripe metadata), so no order was saved and no confirmation emails were sent.</p>' +
+                  '<ul><li>Checkout Session: ' + session.id + '</li><li>Connected account: ' + (event.account || '(platform)') + '</li>' +
+                  '<li>Amount: ' + amt + '</li><li>Guest email: ' + who + '</li>' +
+                  '<li>Paid at: ' + new Date((session.created || 0) * 1000).toISOString() + '</li></ul>' +
+                  '<p>Find it in Stripe (Connect → that account → Payments) and add the order by hand.</p>',
+              }),
+            });
+          } catch (e) { console.error('Missing-metadata alert email failed:', e && e.message); }
           return new Response('OK', { status: 200 });
         }
 
@@ -451,16 +546,16 @@ export default {
           return new Response('OK', { status: 200 });
         }
 
-        // Save order to Supabase
-        await fetch(`${supabaseUrl}/rest/v1/orders`, {
+        // Save order to Supabase (unique stripe_session_id: a Stripe retry gets 409 and is skipped)
+        const saveRes = await fetch(`${supabaseUrl}/rest/v1/orders`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'apikey': env.SUPABASE_SERVICE_KEY, 'Authorization': `Bearer ${env.SUPABASE_SERVICE_KEY}`, 'Prefer': 'return=minimal' },
           body: JSON.stringify({
             host_id: hostId,
             guest_name: guestName,
             guest_email: guestEmail,
-            checkin_date: checkin,
-            checkout_date: checkout_date,
+            checkin_date: checkin || null,
+            checkout_date: checkout_date || null,
             notes,
             property_id: propId,
             property_name: propName,
@@ -471,7 +566,15 @@ export default {
             stripe_session_id: session.id
           })
         });
-        console.log('Order saved for host:', hostId, 'guest:', guestName);
+        if (saveRes.status === 409) {
+          console.log('Order already saved for session', session.id, '— skipping duplicate emails');
+          return new Response('OK', { status: 200 });
+        }
+        if (!saveRes.ok) {
+          console.error('Order save FAILED', saveRes.status, (await saveRes.text()).slice(0, 300), 'session:', session.id);
+        } else {
+          console.log('Order saved for host:', hostId, 'guest:', guestName);
+        }
 
         // Build items HTML rows (used in both emails)
         const itemsHtml = items.map(i => `<tr><td style="padding:10px 0;border-bottom:1px solid #e8e4df;font-size:15px">&#128722; ${i.name}${productNotes[i.name] ? '<div style="font-size:12px;color:#6b7280;margin-top:3px;font-style:italic">&#128203; ' + productNotes[i.name] + '</div>' : ''}</td><td style="padding:10px 0;border-bottom:1px solid #e8e4df;font-size:15px;text-align:right;font-weight:600">$${i.price}</td></tr>`).join('');
@@ -1116,6 +1219,15 @@ export default {
       params.append('cancel_url', body.cancel_url);
       if (body.guest_email) params.append('customer_email', body.guest_email);
       params.append('payment_intent_data[application_fee_amount]', '0');
+      // Pass the order details to Stripe. The webhook saves the order from
+      // session.metadata (host_id etc.). Without this, paid orders are lost.
+      if (body.metadata && typeof body.metadata === 'object') {
+        for (const [k, v] of Object.entries(body.metadata).slice(0, 50)) {
+          const val = v === undefined || v === null ? '' : String(v);
+          if (val === '') continue;
+          params.append(`metadata[${String(k).slice(0, 40)}]`, val.slice(0, 500));
+        }
+      }
       body.items.forEach((item, i) => {
         params.append(`line_items[${i}][price_data][currency]`, 'aud');
         params.append(`line_items[${i}][price_data][product_data][name]`, item.name);
@@ -1129,13 +1241,21 @@ export default {
       });
       responseData = await r.json();
 
+    } else if (isMessagesRequest(body)) {
+      // Anthropic Messages callers (no X-Service, or an unknown one that still
+      // sends messages). Translated to Grok when AI_BACKEND=cloudflare.
+      return handleAiProxy(request, env, body);
     } else {
-      const r = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify(body)
+      // Not a messages request and not a known X-Service. Previously this
+      // fell through to Anthropic. It now stops here so closing that
+      // account cannot receive these payloads.
+      return new Response(JSON.stringify({
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'Send a messages request, or a known X-Service header.' },
+      }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
       });
-      responseData = await r.json();
     }
 
     return new Response(JSON.stringify(responseData), {
@@ -1145,6 +1265,8 @@ export default {
 
   // ── SCHEDULED TRIAL REMINDER ──
   async scheduled(event, env, ctx) {
+    try { await reconcileStoreOrders(env); } catch (e) { console.error('Store reconcile failed:', e && e.message); }
+
     const supabaseUrl = 'https://hjwkycknjiyvrxbcejet.supabase.co';
 
     const now = new Date();

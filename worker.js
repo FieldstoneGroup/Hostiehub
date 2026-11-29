@@ -438,7 +438,25 @@ export default {
         try { productNotes = JSON.parse(meta.product_notes || '{}'); } catch(e) {}
 
         if (!hostId) {
-          console.log('No host_id in metadata — skipping order save');
+          console.warn('No host_id in metadata — order NOT saved. session:', session.id, 'account:', event.account || '', 'amount:', session.amount_total);
+          try {
+            const amt = ((session.amount_total || 0) / 100).toFixed(2) + ' ' + String(session.currency || '').toUpperCase();
+            const who = session.customer_details?.email || session.customer_email || '(no email)';
+            await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RESEND_API_KEY}` },
+              body: JSON.stringify({
+                from: 'Hostie Hub <hello@hostiehub.com.au>',
+                to: 'hello@stayable.co',
+                subject: '⚠️ Hostie Hub payment NOT saved as an order — ' + amt,
+                html: '<p>A guest paid through a Hostie Hub store, but the payment had no order details (no host_id in the Stripe metadata), so no order was saved and no confirmation emails were sent.</p>' +
+                  '<ul><li>Checkout Session: ' + session.id + '</li><li>Connected account: ' + (event.account || '(platform)') + '</li>' +
+                  '<li>Amount: ' + amt + '</li><li>Guest email: ' + who + '</li>' +
+                  '<li>Paid at: ' + new Date((session.created || 0) * 1000).toISOString() + '</li></ul>' +
+                  '<p>Find it in Stripe (Connect → that account → Payments) and add the order by hand.</p>',
+              }),
+            });
+          } catch (e) { console.error('Missing-metadata alert email failed:', e && e.message); }
           return new Response('OK', { status: 200 });
         }
 
@@ -453,16 +471,16 @@ export default {
           return new Response('OK', { status: 200 });
         }
 
-        // Save order to Supabase
-        await fetch(`${supabaseUrl}/rest/v1/orders`, {
+        // Save order to Supabase (unique stripe_session_id: a Stripe retry gets 409 and is skipped)
+        const saveRes = await fetch(`${supabaseUrl}/rest/v1/orders`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'apikey': env.SUPABASE_SERVICE_KEY, 'Authorization': `Bearer ${env.SUPABASE_SERVICE_KEY}`, 'Prefer': 'return=minimal' },
           body: JSON.stringify({
             host_id: hostId,
             guest_name: guestName,
             guest_email: guestEmail,
-            checkin_date: checkin,
-            checkout_date: checkout_date,
+            checkin_date: checkin || null,
+            checkout_date: checkout_date || null,
             notes,
             property_id: propId,
             property_name: propName,
@@ -473,7 +491,15 @@ export default {
             stripe_session_id: session.id
           })
         });
-        console.log('Order saved for host:', hostId, 'guest:', guestName);
+        if (saveRes.status === 409) {
+          console.log('Order already saved for session', session.id, '— skipping duplicate emails');
+          return new Response('OK', { status: 200 });
+        }
+        if (!saveRes.ok) {
+          console.error('Order save FAILED', saveRes.status, (await saveRes.text()).slice(0, 300), 'session:', session.id);
+        } else {
+          console.log('Order saved for host:', hostId, 'guest:', guestName);
+        }
 
         // Build items HTML rows (used in both emails)
         const itemsHtml = items.map(i => `<tr><td style="padding:10px 0;border-bottom:1px solid #e8e4df;font-size:15px">&#128722; ${i.name}${productNotes[i.name] ? '<div style="font-size:12px;color:#6b7280;margin-top:3px;font-style:italic">&#128203; ' + productNotes[i.name] + '</div>' : ''}</td><td style="padding:10px 0;border-bottom:1px solid #e8e4df;font-size:15px;text-align:right;font-weight:600">$${i.price}</td></tr>`).join('');
@@ -1118,6 +1144,15 @@ export default {
       params.append('cancel_url', body.cancel_url);
       if (body.guest_email) params.append('customer_email', body.guest_email);
       params.append('payment_intent_data[application_fee_amount]', '0');
+      // Pass the order details to Stripe. The webhook saves the order from
+      // session.metadata (host_id etc.). Without this, paid orders are lost.
+      if (body.metadata && typeof body.metadata === 'object') {
+        for (const [k, v] of Object.entries(body.metadata).slice(0, 50)) {
+          const val = v === undefined || v === null ? '' : String(v);
+          if (val === '') continue;
+          params.append(`metadata[${String(k).slice(0, 40)}]`, val.slice(0, 500));
+        }
+      }
       body.items.forEach((item, i) => {
         params.append(`line_items[${i}][price_data][currency]`, 'aud');
         params.append(`line_items[${i}][price_data][product_data][name]`, item.name);

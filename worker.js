@@ -351,6 +351,81 @@ async function handleProcessRefund(request, env, body) {
   });
 }
 
+// ── DAILY STORE RECONCILIATION ──
+// Compares paid Stripe Checkout Sessions on every connected host account with
+// saved orders (orders.stripe_session_id). Any paid session with no order, or
+// any account that can't be checked, is emailed to hello@stayable.co.
+// Read-only on Stripe and Supabase. Runs from the existing daily cron.
+export async function reconcileStoreOrders(env, options = {}) {
+  const supabaseUrl = 'https://hjwkycknjiyvrxbcejet.supabase.co';
+  const nowSec = Math.floor((options.now || Date.now()) / 1000);
+  const since = nowSec - (options.lookbackHours || 48) * 3600;
+  const until = nowSec - 30 * 60; // give the webhook 30 minutes
+  const sh = { 'apikey': env.SUPABASE_SERVICE_KEY, 'Authorization': `Bearer ${env.SUPABASE_SERVICE_KEY}` };
+  const hr = await fetch(`${supabaseUrl}/rest/v1/hosts?stripe_connected=eq.true&stripe_account_id=like.acct_*&select=id,username,stripe_account_id`, { headers: sh });
+  const hosts = await hr.json();
+  if (!hr.ok || !Array.isArray(hosts)) throw new Error('reconcile: hosts read failed ' + hr.status);
+  const missing = [];
+  const errors = [];
+  let checked = 0;
+  for (const h of hosts) {
+    let after = '';
+    for (let page = 0; page < 5; page++) {
+      const q = new URLSearchParams({ limit: '100', 'created[gte]': String(since), 'created[lte]': String(until), status: 'complete' });
+      if (after) q.set('starting_after', after);
+      let j = {};
+      const r = await fetch('https://api.stripe.com/v1/checkout/sessions?' + q.toString(), {
+        headers: { 'Authorization': `Bearer ${env.STRIPE_SECRET_KEY}`, 'Stripe-Account': h.stripe_account_id }
+      });
+      try { j = await r.json(); } catch (e) {}
+      if (!r.ok) { errors.push(`${h.username} (${h.stripe_account_id}): Stripe ${r.status} ${(j.error && j.error.message) || ''}`); break; }
+      const data = Array.isArray(j.data) ? j.data : [];
+      const paid = data.filter(s => s.mode === 'payment' && s.payment_status === 'paid');
+      if (paid.length) {
+        const ids = paid.map(s => s.id);
+        const or = await fetch(`${supabaseUrl}/rest/v1/orders?select=stripe_session_id&stripe_session_id=in.(${ids.map(encodeURIComponent).join(',')})`, { headers: sh });
+        let rows = null;
+        try { rows = await or.json(); } catch (e) {}
+        if (!or.ok || !Array.isArray(rows)) { errors.push(`${h.username}: orders read failed ${or.status}`); break; }
+        const have = new Set(rows.map(x => x.stripe_session_id));
+        for (const s of paid) {
+          checked++;
+          if (!have.has(s.id)) {
+            missing.push({ host: h.username, account: h.stripe_account_id, id: s.id,
+              amount: ((s.amount_total || 0) / 100).toFixed(2) + ' ' + String(s.currency || '').toUpperCase(),
+              email: (s.customer_details && s.customer_details.email) || s.customer_email || '',
+              name: (s.customer_details && s.customer_details.name) || '',
+              paid: new Date((s.created || 0) * 1000).toISOString() });
+          }
+        }
+      }
+      if (!j.has_more || !data.length) break;
+      after = data[data.length - 1].id;
+    }
+  }
+  console.log('Store reconcile:', hosts.length, 'hosts,', checked, 'paid sessions,', missing.length, 'missing,', errors.length, 'errors');
+  if ((missing.length || errors.length) && !options.dryRun) {
+    const esc = v => String(v == null ? '' : v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const rowsHtml = missing.map(m => `<li>${esc(m.host)}: ${esc(m.amount)} — ${esc(m.name)} ${esc(m.email)} — paid ${esc(m.paid)} — session ${esc(m.id)} (account ${esc(m.account)})</li>`).join('');
+    const errHtml = errors.map(e => `<li>${esc(e)}</li>`).join('');
+    await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RESEND_API_KEY}` },
+      body: JSON.stringify({
+        from: 'Hostie Hub <hello@hostiehub.com.au>',
+        to: 'hello@stayable.co',
+        subject: missing.length
+          ? `⚠️ Hostie Hub: ${missing.length} paid order${missing.length === 1 ? '' : 's'} missing from the store`
+          : '⚠️ Hostie Hub: daily order check could not complete',
+        html: '<p>Daily check of paid Stripe Checkout Sessions (last 48 hours) against saved Hostie Hub orders.</p>' +
+          (missing.length ? '<p><strong>Paid in Stripe but no order saved:</strong></p><ul>' + rowsHtml + '</ul><p>Add each one as an order and look after the guest.</p>' : '') +
+          (errors.length ? '<p><strong>Could not check:</strong></p><ul>' + errHtml + '</ul>' : ''),
+      }),
+    });
+  }
+  return { hosts: hosts.length, checked, missing, errors };
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -1190,6 +1265,8 @@ export default {
 
   // ── SCHEDULED TRIAL REMINDER ──
   async scheduled(event, env, ctx) {
+    try { await reconcileStoreOrders(env); } catch (e) { console.error('Store reconcile failed:', e && e.message); }
+
     const supabaseUrl = 'https://hjwkycknjiyvrxbcejet.supabase.co';
 
     const now = new Date();
